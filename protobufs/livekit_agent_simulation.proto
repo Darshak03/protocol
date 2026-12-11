@@ -75,18 +75,33 @@ message SimulationRun {
     Usage usage = 13;
     // Quality metrics for this job's call. Unset when the job produced none.
     JobMetrics metrics = 14;
+    // The Scenario.id this job ran; empty for generated runs. Every sample
+    // of one scenario shares it, so a run's jobs group back into scenarios.
+    string scenario_id = 15;
+    // 1-based sample of that scenario within the run; always 1 when the run's
+    // samples is 1.
+    int32 sample = 16;
+    // Set on a failed job whose cause is known; error stays the detail.
+    FailureReason failure_reason = 19;
 
     message Usage {
       int32 text_turns_count = 1;
       int32 audio_turns_count = 2;
     }
+
+    enum FailureReason {
+      FAILURE_REASON_UNSPECIFIED = 0;
+      // The agent under test never joined the simulation's room.
+      FAILURE_REASON_AGENT_JOIN_TIMEOUT = 1;
+    }
   }
 
   message JobMetrics {
     // Headline scores, 0-1. All absent when the simulator spoiled the call.
-    optional float accuracy_score = 1;
-    optional float experience_score = 2;
+    reserved 1, 2;  // was accuracy_score, experience_score (merged into overall_score)
+    reserved "accuracy_score", "experience_score";
     optional float task_completion = 3;  // the scenario verdict as 1/0
+    optional float overall_score = 20;   // weighted mean of the judged and heard scores
 
     STT stt = 4;
     LLM llm = 5;
@@ -108,6 +123,27 @@ message SimulationRun {
     optional bool redundant_statements = 17;
     optional bool poor_question_quality = 18;
     optional float conversation_progression = 19;  // 0-1, derived from the flags above
+
+    // How the call ended. A failing end also sets the job's error.
+    EndReason end_reason = 21;
+    // The simulated caller's language, as a language tag: what it spoke or wrote.
+    string caller_language = 22;
+    // Audio only: the language the caller transcribed the agent in; "" means
+    // caller_language.
+    string caller_listen_language = 23;
+    // Audio only: what the caller's audio went through before the agent heard
+    // it. Absent for a clean call.
+    SimulationImpairments impairments = 24;
+
+    enum EndReason {
+      END_REASON_UNSPECIFIED = 0;
+      END_REASON_SCENARIO_COMPLETED = 1;  // the caller finished the scenario
+      END_REASON_AGENT_ENDED = 2;         // the agent under test ended the call
+      END_REASON_INACTIVITY = 3;          // the agent under test went silent
+      END_REASON_TURN_LIMIT = 4;          // the caller ran out of turns
+      END_REASON_EMPTY_RESPONSE = 5;      // the agent under test kept replying with nothing
+      END_REASON_AGENT_ERROR = 6;         // the agent under test failed mid-call
+    }
 
     // The agent's perception of the caller. Audio only.
     message STT {
@@ -171,6 +207,7 @@ message SimulationRun {
       optional uint32 unanswered_turns = 12;             // the simulated party spoke, the agent never responded
       optional uint32 false_interruption_count = 13;     // needs the RemoteSession; agent paused for a non-interruption
       optional uint32 e2e_latency_ms = 15;               // needs the RemoteSession; the agent's own claim
+      optional uint32 backchannel_count = 16;            // the caller's acknowledgements over the agent's speech
     }
 
     // Rows exist for text and audio. The groups above hold the means and pools
@@ -178,6 +215,10 @@ message SimulationRun {
     message Turn {
       uint32 index = 1;                 // 1-based, conversation order
       livekit.agent.ChatRole role = 2;  // ASSISTANT = the agent under test, USER = simulator persona
+      // The words the judges read for this turn: the speaker's own, or as the
+      // other side heard them when those are unknown (the agent's, without a
+      // RemoteSession).
+      string text = 18;
       optional uint32 start_ms = 3;     // audio only; relative to t0; unset if the turn could not be aligned to the audio
       optional uint32 end_ms = 4;       // audio only
 
@@ -196,15 +237,32 @@ message SimulationRun {
       optional bool eot_misprediction = 15;
       optional bool awkward_silence = 16;
       optional bool unanswered = 17;
+
+      // Audio only; needs the text judge. One per saying of a key entity in
+      // this turn, in order, as the other side heard it. Matched over the whole
+      // call's transcript, so a saying spanning turns sits on its first, and
+      // which of an entity's repeated sayings was heard is the alignment's
+      // best guess.
+      repeated Entity entities = 19;
+      // the agent's chat item id for the first message this turn holds, as its
+      // stored transcript carries it; "" without a RemoteSession
+      string item_id = 20;
+
+      message Entity {
+        string said = 1;      // the entity as the speaker said it
+        string heard = 2;     // the listener's normalized words where it landed; "" if dropped
+        bool recognized = 3;  // heard with no word errors
+      }
     }
   }
 
   // Aggregates over this run's jobs, so a run summary does not have to pull
   // every job and turn. Reuses the JobMetrics group shapes.
   message RunMetrics {
-    optional float accuracy_score = 1;     // mean over scored jobs
-    optional float experience_score = 2;
+    reserved 1, 2;  // was accuracy_score, experience_score (merged into overall_score)
+    reserved "accuracy_score", "experience_score";
     optional float scenario_pass_rate = 3; // share of jobs whose scenario verdict passed
+    optional float overall_score = 10;     // mean over scored jobs
 
     JobMetrics.STT stt = 4;
     JobMetrics.LLM llm = 5;
@@ -225,6 +283,18 @@ message SimulationRun {
     string pull_request = 4;
     string run_url = 5;  // link back to the CI job
     string actor = 6;
+  }
+
+  // Runs each scenario more than once, so a flaky sample is distinguishable
+  // from a broken scenario. Both fields are required when it is present.
+  message SamplingOptions {
+    // Samples per scenario, > 1. The run holds scenarios × samples jobs,
+    // subject to the usual job cap.
+    int32 samples = 1;
+    // The share of a scenario's samples that must pass for that scenario to
+    // pass, 0-1. A scenario needs round(rate × samples) of them, so 1
+    // requires every sample and 0.67 of 3 requires 2.
+    double pass_rate = 2;
   }
 
   message Create {
@@ -248,10 +318,28 @@ message SimulationRun {
       SimulationMode mode = 9;
 
       // Impairments applied to the simulated user's audio; AUDIO mode only.
+      // TODO(u9g): migrate these to SimulationImpairments.
       bool background_noise = 10;
       bool low_quality_microphone = 11;
       bool packet_loss = 12;
       optional CI ci = 13;
+      // Absent runs each scenario once and requires it to pass. Requires
+      // scenario_group. The run fails if any scenario fails; pass@k and
+      // pass^k report over scenarios and neither gates.
+      optional SamplingOptions sampling = 14;
+
+      // When set, every job dials this number over SIP instead of dispatching
+      // agent_name, as CreateSIPParticipantRequest would. AUDIO mode only.
+      string sip_call_to = 15;
+      // Outbound trunk to dial through. Empty dials from sip_number, which must
+      // then be a LiveKit phone number the project owns.
+      string sip_trunk_id = 16;
+      string sip_number = 17;
+
+      // Named deployment of agent_name to dispatch to; empty is production.
+      string deployment = 18;
+
+      string persona_model = 19;
     }
     message Response {
       string simulation_run_id = 1;
@@ -373,6 +461,9 @@ message SimulationRun {
   optional int32 issue_count = 21;
   // The pipeline this run came from; unset when it did not come from one.
   optional CI ci = 22;
+  // Absent when the run ran each scenario once and required it to pass.
+  optional SamplingOptions sampling = 23;
+  string persona_model = 24;
 
   message Usage {
     int32 text_turns_count = 1;
@@ -397,17 +488,23 @@ message Scenario {
   string label = 1;
   string instructions = 2;
   string agent_expectations = 3;
-  // Set as participant attributes on the simulation participant's access token.
+  // Surfaced to the agent under test as SimulationContext scenario tags.
   map<string, string> tags = 4;
   // Arbitrary JSON-encoded object, surfaced to the agent under test as
   // SimulationContext userdata (e.g. inputs and benchmark target state).
   string userdata = 5;
+  // SCN_-prefixed guid. Stable across edits to label, instructions, or
+  // expectations, so runs of the same scenario can be correlated over time.
+  string id = 6;
 }
 
 // A named group of scenarios, mirroring a whole scenarios.yaml file.
 message ScenarioGroup {
   string name = 1;
   repeated Scenario scenarios = 2;
+  // SCNG_-prefixed guid. Stable identity of the scenarios file, independent
+  // of its name.
+  string id = 3;
 }
 
 // How the simulated user interacts with the agent under test.
@@ -419,8 +516,16 @@ enum SimulationMode {
   SIMULATION_MODE_AUDIO = 2;
 }
 
-// Carried (protojson-encoded) in the simulation room's metadata so the agent
-// under test can read the scenario + run identity synchronously at connect.
+// What the simulated caller's audio went through before the agent heard it.
+message SimulationImpairments {
+  bool background_noise = 1;
+  bool low_quality_microphone = 2;
+  bool packet_loss = 3;
+}
+
+// Carried (protojson-encoded) in the Job's lk.simulator.dispatch attribute, set
+// on the agent dispatch, so the agent under test can read the scenario + run
+// identity synchronously at job start.
 message SimulationDispatch {
   string simulation_run_id = 1;
   string job_id = 2;

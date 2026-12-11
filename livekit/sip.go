@@ -3,6 +3,8 @@ package livekit
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strconv"
@@ -26,24 +28,102 @@ const MaxSIPMediaTimeout = 10 * time.Minute
 var (
 	_ xtwirp.ErrorMeta = (*SIPStatus)(nil)
 	_ error            = (*SIPStatus)(nil)
+
+	_ xtwirp.ErrorMeta = (*SIPTransferError)(nil)
+	_ error            = (*SIPTransferError)(nil)
 )
 
-// SIPStatusFrom unwraps an error and returns associated SIP call status, if any.
-func SIPStatusFrom(err error) *SIPStatus {
+// SIPTransferErrorFrom unwraps an error and returns the associated SIP transfer
+// details, if any. A rejected transfer also carries a SIPStatus, see SIPStatusFrom.
+func SIPTransferErrorFrom(err error) *SIPTransferError {
+	// Local error tree is cheaper than the protobuf roundtrip below, so check this first.
+	if e, ok := errors.AsType[*SIPTransferError](err); ok {
+		return e
+	}
 	st, ok := status.FromError(err)
 	if !ok {
 		return nil
 	}
 	for _, d := range st.Details() {
-		if e, ok := d.(*SIPStatus); ok {
+		if e, ok := d.(*SIPTransferError); ok {
 			return e
 		}
 	}
 	return nil
 }
 
-func (p SIPStatusCode) ShortName() string {
-	return strings.TrimPrefix(p.String(), "SIP_STATUS_")
+func (p *SIPTransferError) Error() string {
+	if p.SipStatus != nil {
+		return fmt.Sprintf("sip transfer failed: %s: %s", p.Reason, p.SipStatus.Error())
+	}
+	return fmt.Sprintf("sip transfer failed: %s", p.Reason)
+}
+
+// Unwrap returns the SIP status the transfer was rejected with, if one was
+// reported, so errors.As and errors.AsType reach it through the transfer error.
+func (p *SIPTransferError) Unwrap() error {
+	if p.SipStatus == nil {
+		return nil
+	}
+	return p.SipStatus
+}
+
+// GRPCStatus takes the code from the SIP status when the transfer was rejected
+// with one. The other reasons have no SIP response to map, and the code for
+// those is set by the caller that builds the error, so they report Unknown here.
+func (p *SIPTransferError) GRPCStatus() *status.Status {
+	code := codes.Unknown
+	if p.SipStatus != nil {
+		// Only extracting the code here and rebuilding the status below
+		// to avoid dropping the transfer reason in the details.
+		code = p.SipStatus.GRPCStatus().Code()
+	}
+	st := status.New(code, p.Error())
+	if st2, err := st.WithDetails(p); err == nil {
+		return st2
+	}
+	return st
+}
+
+func (p *SIPTransferError) TwirpErrorMeta() map[string]string {
+	m := map[string]string{
+		"sip_transfer_reason": p.Reason.String(),
+	}
+	if p.TransferId != "" {
+		m["sip_transfer_id"] = p.TransferId
+	}
+	// Report the SIP status under the same keys a dialing failure uses, so a
+	// client reads one set of keys regardless of which call failed.
+	if p.SipStatus != nil {
+		for k, v := range p.SipStatus.TwirpErrorMeta() {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+// SIPStatusFrom unwraps an error and returns associated SIP call status, if any.
+func SIPStatusFrom(err error) *SIPStatus {
+	// Local error tree is cheaper than the protobuf roundtrip below, so check this first.
+	if e, ok := errors.AsType[*SIPStatus](err); ok {
+		return e
+	}
+	st, ok := status.FromError(err)
+	if !ok {
+		return nil
+	}
+	for _, d := range st.Details() {
+		switch e := d.(type) {
+		case *SIPStatus:
+			return e
+		case *SIPTransferError:
+			// A failed transfer reports its SIP status inside its own details.
+			if e.SipStatus != nil {
+				return e.SipStatus
+			}
+		}
+	}
+	return nil
 }
 
 func (p *SIPStatus) Error() string {
@@ -51,6 +131,48 @@ func (p *SIPStatus) Error() string {
 		return fmt.Sprintf("sip status: %d: %s", p.Code, p.Status)
 	}
 	return fmt.Sprintf("sip status: %d (%s)", p.Code, p.Code.ShortName())
+}
+
+func (p *SIPStatus) GRPCStatus() *status.Status {
+	code, ok := sipCodeToGRPCCode[p.Code]
+	if !ok {
+		code = codes.Unknown // 1xx and 2xx codes should never emit an error, something is wrong.
+		if p.Code < 200 {
+			code = codes.Unknown // 1xx are not final responses, something is wrong.
+		} else if p.Code < 300 {
+			return status.New(codes.OK, "OK") // Preserving previous behavior
+		} else if p.Code < 500 {
+			code = codes.InvalidArgument
+		} else if p.Code < 600 {
+			code = codes.FailedPrecondition // 5xx from remote server, per guideline (c) in gRPC docs
+		} else if p.Code < 700 {
+			code = codes.InvalidArgument // Same as 4xx, but authoritative
+		}
+	}
+	msg := p.Status
+	if msg == "" {
+		msg = p.Code.ShortName()
+	}
+	st := status.New(code, fmt.Sprintf("sip status %d: %s", p.Code, msg))
+	if st2, err := st.WithDetails(p); err == nil {
+		return st2
+	}
+	return st
+}
+
+func (p *SIPStatus) TwirpErrorMeta() map[string]string {
+	status := p.Status
+	if status == "" {
+		status = p.Code.String()
+	}
+	return map[string]string{
+		"sip_status_code": strconv.Itoa(int(p.Code)),
+		"sip_status":      status,
+	}
+}
+
+func (p SIPStatusCode) ShortName() string {
+	return strings.TrimPrefix(p.String(), "SIP_STATUS_")
 }
 
 // Maps SIP response codes received from remote SIP servers to GRPC error codes.
@@ -128,44 +250,6 @@ var sipCodeToGRPCCode = map[SIPStatusCode]codes.Code{
 	SIPStatusCode_SIP_STATUS_GLOBAL_NOT_ACCEPTABLE:          codes.InvalidArgument,
 	SIPStatusCode_SIP_STATUS_GLOBAL_UNWANTED:                codes.PermissionDenied,
 	SIPStatusCode_SIP_STATUS_GLOBAL_REJECTED:                codes.PermissionDenied,
-}
-
-func (p *SIPStatus) GRPCStatus() *status.Status {
-	code, ok := sipCodeToGRPCCode[p.Code]
-	if !ok {
-		code = codes.Unknown // 1xx and 2xx codes should never emit an error, something is wrong.
-		if p.Code < 200 {
-			code = codes.Unknown // 1xx are not final responses, something is wrong.
-		} else if p.Code < 300 {
-			return status.New(codes.OK, "OK") // Preserving previous behavior
-		} else if p.Code < 500 {
-			code = codes.InvalidArgument
-		} else if p.Code < 600 {
-			code = codes.FailedPrecondition // 5xx from remote server, per guideline (c) in gRPC docs
-		} else if p.Code < 700 {
-			code = codes.InvalidArgument // Same as 4xx ,but authoritative
-		}
-	}
-	msg := p.Status
-	if msg == "" {
-		msg = p.Code.ShortName()
-	}
-	st := status.New(code, fmt.Sprintf("sip status %d: %s", p.Code, msg))
-	if st2, err := st.WithDetails(p); err == nil {
-		return st2
-	}
-	return st
-}
-
-func (p *SIPStatus) TwirpErrorMeta() map[string]string {
-	status := p.Status
-	if status == "" {
-		status = p.Code.String()
-	}
-	return map[string]string{
-		"sip_status_code": strconv.Itoa(int(p.Code)),
-		"sip_status":      status,
-	}
 }
 
 // Name returns a lower-case short name for the transport.
@@ -441,17 +525,31 @@ func (p *CreateSIPOutboundTrunkRequest) ValidateResult() ValidationResult {
 }
 
 func (p *CreateSIPInboundTrunkRequest) Validate() error {
-	return p.ValidateResult().Error()
+	return p.validateResult(false).Error()
 }
 
 func (p *CreateSIPInboundTrunkRequest) ValidateResult() ValidationResult {
+	return p.validateResult(false)
+}
+
+// ValidateAddresses is like Validate, but also rejects invalid allowed_addresses entries.
+func (p *CreateSIPInboundTrunkRequest) ValidateAddresses() error {
+	return p.validateResult(true).Error()
+}
+
+// ValidateResultAddresses is like ValidateResult, but also rejects invalid allowed_addresses entries.
+func (p *CreateSIPInboundTrunkRequest) ValidateResultAddresses() ValidationResult {
+	return p.validateResult(true)
+}
+
+func (p *CreateSIPInboundTrunkRequest) validateResult(enforceAddressValidation bool) ValidationResult {
 	if p.Trunk == nil {
 		return ValidationFailure(errors.New("missing trunk"))
 	}
 	if p.Trunk.SipTrunkId != "" {
 		return ValidationFailure(errors.New("trunk id must not be set"))
 	}
-	return p.Trunk.ValidateResult()
+	return p.Trunk.validateResult(enforceAddressValidation)
 }
 
 func (p *UpdateSIPOutboundTrunkRequest) Validate() error {
@@ -487,10 +585,24 @@ func (p *UpdateSIPOutboundTrunkRequest) ValidateResult() ValidationResult {
 }
 
 func (p *UpdateSIPInboundTrunkRequest) Validate() error {
-	return p.ValidateResult().Error()
+	return p.validateResult(false).Error()
 }
 
 func (p *UpdateSIPInboundTrunkRequest) ValidateResult() ValidationResult {
+	return p.validateResult(false)
+}
+
+// ValidateAddresses is like Validate, but also rejects invalid allowed_addresses entries being set or added.
+func (p *UpdateSIPInboundTrunkRequest) ValidateAddresses() error {
+	return p.validateResult(true).Error()
+}
+
+// ValidateResultAddresses is like ValidateResult, but also rejects invalid allowed_addresses entries being set or added.
+func (p *UpdateSIPInboundTrunkRequest) ValidateResultAddresses() ValidationResult {
+	return p.validateResult(true)
+}
+
+func (p *UpdateSIPInboundTrunkRequest) validateResult(enforceAddressValidation bool) ValidationResult {
 	if p.SipTrunkId == "" {
 		return ValidationFailure(errors.New("trunk id must be set"))
 	}
@@ -508,21 +620,72 @@ func (p *UpdateSIPInboundTrunkRequest) ValidateResult() ValidationResult {
 		if info.SipTrunkId != "" && info.SipTrunkId != p.SipTrunkId {
 			return ValidationFailure(errors.New("trunk id in the info must be empty or match the id in the update"))
 		}
-		return info.ValidateResult()
+		return info.validateResult(enforceAddressValidation)
 	case *UpdateSIPInboundTrunkRequest_Update:
 		diff := a.Update
 		if diff == nil {
 			return ValidationFailure(errors.New("missing trunk update"))
 		}
-		return ValidationResult{diff.Validate(), nil}
+		return ValidationResult{diff.validate(enforceAddressValidation), nil}
 	}
 }
 
-func (p *SIPInboundTrunkInfo) Validate() error {
-	return p.ValidateResult().Error()
+func validateAllowedAddresses(addresses []string) error {
+	var errs []error
+	for _, address := range addresses {
+		if err := validateAllowedAddressEntry(address); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
+// validateAllowedAddressEntry checks a single allowed_addresses entry of an inbound trunk.
+//
+// An entry must be an IPv4 or IPv6 address or CIDR block.
+func validateAllowedAddressEntry(address string) error {
+	_, err := ParseSIPAllowedAddress(address)
+	return err
+}
+
+// ParseSIPAllowedAddress parses a single allowed_addresses entry of an inbound trunk.
+//
+// An entry must be an IPv4 or IPv6 address or CIDR block. A single address is returned as a full-length prefix.
+// This is the same check used by strict inbound trunk validation, so callers matching addresses stay in sync with it.
+func ParseSIPAllowedAddress(address string) (netip.Prefix, error) {
+	var prefix netip.Prefix
+	if strings.Contains(address, "/") {
+		p, err := netip.ParsePrefix(address)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("invalid allowed address %q: must be an IP address or CIDR block", address)
+		}
+		prefix = p
+	} else {
+		a, err := netip.ParseAddr(address)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("invalid allowed address %q: must be an IP address or CIDR block", address)
+		}
+		if a.Zone() != "" {
+			return netip.Prefix{}, fmt.Errorf("invalid allowed address %q: IPv6 zones are not allowed", address)
+		}
+		prefix = netip.PrefixFrom(a, a.BitLen())
+	}
+	if prefix.Addr().Is4In6() {
+		return netip.Prefix{}, fmt.Errorf("invalid allowed address %q: use the IPv4 form instead of an IPv4-mapped IPv6 address", address)
+	}
+	return prefix, nil
+}
+
+func (p *SIPInboundTrunkInfo) Validate() error {
+	return p.validateResult(false).Error()
+}
+
+// ValidateResult is like Validate, but also returns soft errors, including invalid allowed_addresses entries.
 func (p *SIPInboundTrunkInfo) ValidateResult() ValidationResult {
+	return p.validateResult(false)
+}
+
+func (p *SIPInboundTrunkInfo) validateResult(enforceAddressValidation bool) ValidationResult {
 	hasAuth := p.AuthUsername != "" || p.AuthPassword != ""
 	hasCIDR := len(p.AllowedAddresses) != 0
 	hasNumbers := len(p.Numbers) != 0 // TODO: remove this condition, it doesn't really help with security
@@ -532,8 +695,19 @@ func (p *SIPInboundTrunkInfo) ValidateResult() ValidationResult {
 	if err := p.Media.Validate(); err != nil {
 		return ValidationFailure(err)
 	}
+	if c := p.RingingTimeoutStatus; c != SIPStatusCode_SIP_STATUS_UNKNOWN && (c < 400 || c > 699) {
+		return ValidationFailure(psrpc.NewErrorf(psrpc.InvalidArgument, "ringing timeout status must be 4xx-6xx, got %d", c))
+	}
 
-	result := validateHeaders(p.Headers)
+	var result ValidationResult
+	if err := validateAllowedAddresses(p.AllowedAddresses); err != nil {
+		if enforceAddressValidation {
+			return ValidationFailure(psrpc.NewError(psrpc.InvalidArgument, err))
+		}
+		result.softErrs = append(result.softErrs, err)
+	}
+
+	result = result.Combine(validateHeaders(p.Headers))
 	if !result.OK() {
 		return result
 	}
@@ -544,15 +718,31 @@ func (p *SIPInboundTrunkInfo) ValidateResult() ValidationResult {
 	if err := validateHeaderToAttributes(p.HeadersToAttributes); err != nil {
 		return result.WithError(err)
 	}
+
 	return result
 }
 
+// Validate validates the update itself. It does not check allowed_addresses entries; use ValidateAddresses for that.
 func (p *SIPInboundTrunkUpdate) Validate() error {
+	return p.validate(false)
+}
+
+// ValidateAddresses is like Validate, but also rejects invalid allowed_addresses entries being set or added.
+func (p *SIPInboundTrunkUpdate) ValidateAddresses() error {
+	return p.validate(true)
+}
+
+func (p *SIPInboundTrunkUpdate) validate(enforceAddressValidation bool) error {
 	if err := p.Numbers.Validate(); err != nil {
 		return err
 	}
 	if err := p.AllowedAddresses.Validate(); err != nil {
 		return err
+	}
+	if enforceAddressValidation && p.AllowedAddresses != nil {
+		if err := validateAllowedAddresses(slices.Concat(p.AllowedAddresses.Set, p.AllowedAddresses.Add)); err != nil {
+			return psrpc.NewError(psrpc.InvalidArgument, err)
+		}
 	}
 	if err := p.AllowedNumbers.Validate(); err != nil {
 		return err
@@ -563,12 +753,29 @@ func (p *SIPInboundTrunkUpdate) Validate() error {
 	return nil
 }
 
+// Apply applies the update to the trunk and validates the result.
+// Invalid allowed_addresses entries are not rejected; use ApplyAddresses for that.
 func (p *SIPInboundTrunkUpdate) Apply(info *SIPInboundTrunkInfo) error {
-	return p.ApplyResult(info).Error()
+	return p.applyResult(info, false).Error()
 }
 
+// ApplyResult is like Apply, but returns the full validation result.
 func (p *SIPInboundTrunkUpdate) ApplyResult(info *SIPInboundTrunkInfo) ValidationResult {
-	if err := p.Validate(); err != nil {
+	return p.applyResult(info, false)
+}
+
+// ApplyAddresses is like Apply, but also rejects invalid allowed_addresses entries being set or added.
+func (p *SIPInboundTrunkUpdate) ApplyAddresses(info *SIPInboundTrunkInfo) error {
+	return p.applyResult(info, true).Error()
+}
+
+// ApplyResultAddresses is like ApplyResult, but also rejects invalid allowed_addresses entries being set or added.
+func (p *SIPInboundTrunkUpdate) ApplyResultAddresses(info *SIPInboundTrunkInfo) ValidationResult {
+	return p.applyResult(info, true)
+}
+
+func (p *SIPInboundTrunkUpdate) applyResult(info *SIPInboundTrunkInfo, enforceAddressValidation bool) ValidationResult {
+	if err := p.validate(enforceAddressValidation); err != nil {
 		return ValidationFailure(err)
 	}
 	applyListUpdate(&info.Numbers, p.Numbers)
@@ -581,7 +788,8 @@ func (p *SIPInboundTrunkUpdate) ApplyResult(info *SIPInboundTrunkInfo) Validatio
 	applyUpdate(&info.Metadata, p.Metadata)
 	updateMediaConfig(info, &info.Media, &info.MediaEncryption, p.Media, p.MediaEncryption)
 	info.Upgrade()
-	return info.ValidateResult()
+	// New entries were checked by validate above, so entries already on the trunk are only soft errors.
+	return info.validateResult(false)
 }
 
 type UpdateSIPOutboundTrunkRequestAction interface {
@@ -729,6 +937,10 @@ type UpdateSIPInboundTrunkRequestAction interface {
 	isUpdateSIPInboundTrunkRequest_Action
 	Apply(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, error)
 	ApplyResult(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, ValidationResult)
+	// ApplyAddresses and ApplyResultAddresses also reject invalid allowed_addresses entries.
+	// Replace checks the whole new trunk; Update checks only the entries being set or added.
+	ApplyAddresses(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, error)
+	ApplyResultAddresses(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, ValidationResult)
 }
 
 var (
@@ -737,14 +949,22 @@ var (
 )
 
 func (p *UpdateSIPInboundTrunkRequest_Replace) Apply(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, error) {
-	val, result := p.ApplyResult(info)
-	if !result.OK() {
-		return nil, result.Error()
-	}
-	return val, nil
+	return resultToError(p.applyResult(info, false))
 }
 
 func (p *UpdateSIPInboundTrunkRequest_Replace) ApplyResult(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, ValidationResult) {
+	return p.applyResult(info, false)
+}
+
+func (p *UpdateSIPInboundTrunkRequest_Replace) ApplyAddresses(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, error) {
+	return resultToError(p.applyResult(info, true))
+}
+
+func (p *UpdateSIPInboundTrunkRequest_Replace) ApplyResultAddresses(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, ValidationResult) {
+	return p.applyResult(info, true)
+}
+
+func (p *UpdateSIPInboundTrunkRequest_Replace) applyResult(info *SIPInboundTrunkInfo, enforceAddressValidation bool) (*SIPInboundTrunkInfo, ValidationResult) {
 	val := proto.CloneOf(p.Replace)
 	if val == nil {
 		return nil, ValidationFailure(errors.New("missing trunk"))
@@ -752,30 +972,45 @@ func (p *UpdateSIPInboundTrunkRequest_Replace) ApplyResult(info *SIPInboundTrunk
 	if info.SipTrunkId != "" {
 		val.SipTrunkId = info.SipTrunkId
 	}
-	if result := val.ValidateResult(); !result.OK() {
+	if result := val.validateResult(enforceAddressValidation); !result.OK() {
 		return nil, result
 	}
 	return val, ValidationResult{}
 }
 
 func (p *UpdateSIPInboundTrunkRequest_Update) Apply(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, error) {
-	val, result := p.ApplyResult(info)
-	if !result.OK() {
-		return nil, result.Error()
-	}
-	return val, nil
+	return resultToError(p.applyResult(info, false))
 }
 
 func (p *UpdateSIPInboundTrunkRequest_Update) ApplyResult(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, ValidationResult) {
+	return p.applyResult(info, false)
+}
+
+func (p *UpdateSIPInboundTrunkRequest_Update) ApplyAddresses(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, error) {
+	return resultToError(p.applyResult(info, true))
+}
+
+func (p *UpdateSIPInboundTrunkRequest_Update) ApplyResultAddresses(info *SIPInboundTrunkInfo) (*SIPInboundTrunkInfo, ValidationResult) {
+	return p.applyResult(info, true)
+}
+
+func (p *UpdateSIPInboundTrunkRequest_Update) applyResult(info *SIPInboundTrunkInfo, enforceAddressValidation bool) (*SIPInboundTrunkInfo, ValidationResult) {
 	diff := p.Update
 	if diff == nil {
 		return nil, ValidationFailure(errors.New("missing trunk update"))
 	}
 	val := proto.CloneOf(info)
-	if result := diff.ApplyResult(val); !result.OK() {
+	if result := diff.applyResult(val, enforceAddressValidation); !result.OK() {
 		return nil, result
 	}
 	return val, ValidationResult{}
+}
+
+func resultToError(val *SIPInboundTrunkInfo, result ValidationResult) (*SIPInboundTrunkInfo, error) {
+	if !result.OK() {
+		return nil, result.Error()
+	}
+	return val, nil
 }
 
 func (p *CreateSIPDispatchRuleRequest) DispatchRuleInfo() *SIPDispatchRuleInfo {
@@ -843,6 +1078,83 @@ func (p *SIPDispatchRuleInfo) Validate() error {
 	}
 	if err := p.Media.Validate(); err != nil {
 		return err
+	}
+	if p.AgentSplit != nil {
+		if err := p.AgentSplit.Validate(); err != nil {
+			return err
+		}
+		// The split selects the agent for each call. A second agent list makes the result unclear.
+		if len(p.RoomConfig.GetAgents()) != 0 {
+			return errors.New("agent split cannot be set together with agents in room config")
+		}
+	}
+	return nil
+}
+
+// maxSIPAgentSplitTargets is the largest number of targets in one SIPAgentSplit.
+const maxSIPAgentSplitTargets = 10
+
+func (p *SIPAgentSplit) Validate() error {
+	if p == nil {
+		return nil
+	}
+	if len(p.Targets) == 0 {
+		return errors.New("agent split must have at least one target")
+	}
+	if len(p.Targets) > maxSIPAgentSplitTargets {
+		return fmt.Errorf("agent split must have at most %d targets", maxSIPAgentSplitTargets)
+	}
+	for i, t := range p.Targets {
+		// A target without an agent name is not dispatched when the project requires explicit dispatch.
+		if t.GetAgent().GetAgentName() == "" {
+			return fmt.Errorf("agent split target %d: missing agent name", i)
+		}
+	}
+	// A weight of zero is valid: it stops the calls to a target without removing it.
+	// But at least one target must be able to get calls.
+	if p.totalWeight() == 0 {
+		return errors.New("agent split must have at least one target with a positive weight")
+	}
+	return nil
+}
+
+// RoomConfigForCall returns the room config for one call.
+// If the rule has an agent split, the result has exactly one agent: a target selected at random by weight.
+// The rule itself is not changed.
+func (p *SIPDispatchRuleInfo) RoomConfigForCall() *RoomConfiguration {
+	conf := p.GetRoomConfig()
+	split := p.GetAgentSplit()
+	total := split.totalWeight()
+	if total == 0 {
+		return conf
+	}
+	target := split.targetAt(rand.Uint64N(total))
+	conf = proto.CloneOf(conf)
+	if conf == nil {
+		conf = &RoomConfiguration{}
+	}
+	conf.Agents = []*RoomAgentDispatch{proto.CloneOf(target.GetAgent())}
+	return conf
+}
+
+func (p *SIPAgentSplit) totalWeight() uint64 {
+	var total uint64
+	for _, t := range p.GetTargets() {
+		total += uint64(t.GetWeight())
+	}
+	return total
+}
+
+// targetAt returns the target that owns position n.
+// Each target owns a range of positions as large as its weight, in list order.
+// n must be less than the total weight.
+func (p *SIPAgentSplit) targetAt(n uint64) *SIPAgentSplitTarget {
+	for _, t := range p.GetTargets() {
+		w := uint64(t.GetWeight())
+		if n < w {
+			return t
+		}
+		n -= w
 	}
 	return nil
 }
@@ -1240,6 +1552,22 @@ func (p *CreateSIPParticipantRequest) Upgrade() {
 		return
 	}
 	p.Media = p.Media.UpgradeWith(p.MediaEncryption)
+	p.Dialtone = UpgradeSIPDialtone(p.Dialtone, p.PlayRingtone || p.PlayDialtone)
+}
+
+func (p *TransferSIPParticipantRequest) Upgrade() {
+	if p == nil {
+		return
+	}
+	p.Dialtone = UpgradeSIPDialtone(p.Dialtone, p.PlayDialtone)
+}
+
+// UpgradeSIPDialtone maps the deprecated play_dialtone flag to SIP_DIALTONE_ETSI when dialtone is unset.
+func UpgradeSIPDialtone(tone SIPDialtone, playDialtone bool) SIPDialtone {
+	if tone == SIPDialtone_SIP_DIALTONE_DISABLED && playDialtone {
+		return SIPDialtone_SIP_DIALTONE_ETSI
+	}
+	return tone
 }
 
 func (p *SIPMediaEncryption) Deref() SIPMediaEncryption {

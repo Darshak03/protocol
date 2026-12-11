@@ -64,7 +64,10 @@ type platformCPUMonitor interface {
 
 type CPUStats struct {
 	idleCPUs atomic.Float64
+	// set by the first sample, the load reads as 0 until then
+	sampled  atomic.Bool
 	platform platformCPUMonitor
+	hostCPU  bool
 
 	idleCallback    func(idle float64)
 	procCallback    func(*ProcStats)
@@ -128,14 +131,40 @@ func aggregateMemoryStats(entries []procEntry, selfPID, pageSize int) (memoryTot
 	return
 }
 
-func NewCPUStats(idleUpdateCallback func(idle float64)) (*CPUStats, error) {
-	p, err := newPlatformCPUMonitor()
+type CPUStatsOption func(*cpuStatsOptions)
+
+type cpuStatsOptions struct {
+	hostCPU bool
+}
+
+// WithHostCPU measures CPU for the whole host from /proc/stat instead of the container cgroup,
+// for a process that owns its node, so softirq and other processes on the node count as load.
+func WithHostCPU() CPUStatsOption {
+	return func(o *cpuStatsOptions) {
+		o.hostCPU = true
+	}
+}
+
+func NewCPUStats(idleUpdateCallback func(idle float64), opts ...CPUStatsOption) (*CPUStats, error) {
+	var o cpuStatsOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+
+	var p platformCPUMonitor
+	var err error
+	if o.hostCPU {
+		p, err = newOSStatCPUMonitor()
+	} else {
+		p, err = newPlatformCPUMonitor()
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	c := &CPUStats{
 		platform:        p,
+		hostCPU:         o.hostCPU,
 		warningThrottle: core.NewThrottle(time.Minute),
 		idleCallback:    idleUpdateCallback,
 		closeChan:       make(chan struct{}),
@@ -169,20 +198,27 @@ func (c *CPUStats) GetCPUIdle() float64 {
 }
 
 func (c *CPUStats) NumCPU() float64 {
-	if n := EffectiveCPURequest(); n > 0 {
-		return n
+	// idle from the host monitor is in host CPUs, a container CPU request does not apply
+	if !c.hostCPU {
+		if n := EffectiveCPURequest(); n > 0 {
+			return n
+		}
 	}
 	return c.platform.numCPU()
 }
 
 func (c *CPUStats) GetCPULoad() float64 {
-	var cpuLoad float64
-	cpuIdle := c.GetCPUIdle()
 	nCPU := c.NumCPU()
-	if nCPU > 0 && cpuIdle > 0 {
-		cpuLoad = 1 - (cpuIdle / c.NumCPU())
+	if nCPU <= 0 || !c.sampled.Load() {
+		return 0
 	}
-	return cpuLoad
+	// idle 0 is a saturated node, not a missing sample
+	return min(1, max(0, 1-c.GetCPUIdle()/nCPU))
+}
+
+func (c *CPUStats) storeIdle(idle float64) {
+	c.idleCPUs.Store(idle)
+	c.sampled.Store(true)
 }
 
 func (c *CPUStats) Stop() {
@@ -198,23 +234,27 @@ func (c *CPUStats) monitorCPULoad() {
 		case <-c.closeChan:
 			return
 		case <-ticker.C:
-			idle, err := c.platform.getCPUIdle()
-			if err != nil {
-				logger.Errorw("failed retrieving CPU idle", err)
-				continue
-			}
-
-			c.idleCPUs.Store(idle)
-			idleRatio := idle / c.platform.numCPU()
-
-			if idleRatio < 0.1 {
-				c.warningThrottle(func() { logger.Infow("high cpu load", "load", 1-idleRatio) })
-			}
-
-			if c.idleCallback != nil {
-				c.idleCallback(idle)
-			}
+			c.sampleCPUIdle()
 		}
+	}
+}
+
+func (c *CPUStats) sampleCPUIdle() {
+	idle, err := c.platform.getCPUIdle()
+	if err != nil {
+		logger.Errorw("failed retrieving CPU idle", err)
+		return
+	}
+
+	c.storeIdle(idle)
+	idleRatio := idle / c.platform.numCPU()
+
+	if idleRatio < 0.1 {
+		c.warningThrottle(func() { logger.Infow("high cpu load", "load", 1-idleRatio) })
+	}
+
+	if c.idleCallback != nil {
+		c.idleCallback(idle)
 	}
 }
 
@@ -304,7 +344,7 @@ func (c *CPUStats) monitorProcesses() {
 				stats.CpuIdle -= cpu
 			}
 
-			c.idleCPUs.Store(stats.CpuIdle)
+			c.storeIdle(stats.CpuIdle)
 
 			if c.procCallback != nil {
 				c.procCallback(stats)
